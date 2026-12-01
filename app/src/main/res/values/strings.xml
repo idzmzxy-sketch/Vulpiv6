@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vulpi</string>
+    <string name="service_desc">Vulpi, teman AI berwujud rubah mungil yang melayang di layar. Ia bisa melihat layar (screenshot), membaca teks di layar, serta menekan dan mengetik atas perintah pengguna.</string>
+</resources>

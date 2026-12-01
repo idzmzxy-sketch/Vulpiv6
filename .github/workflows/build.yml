@@ -1,0 +1,185 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Unduh Stockfish (Android arm64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p sf app/src/main/jniLibs/arm64-v8a
+          for tag in sf_19 sf_18 sf_17.1 sf_17; do
+            name=$(gh release view "$tag" --repo official-stockfish/Stockfish --json assets -q '.assets[].name' | grep -i android | grep -vi -e dotprod -e armv7 | head -n1 || true)
+            if [ -n "$name" ]; then
+              echo "Memakai $tag / $name"
+              gh release download "$tag" --repo official-stockfish/Stockfish --pattern "$name" --dir sf || true
+              break
+            fi
+          done
+          cd sf
+          for f in *; do
+            case "$f" in
+              *.zip) unzip -q -o "$f" ;;
+              *.tar|*.tar.*|*.tgz) tar -xf "$f" ;;
+            esac
+          done
+          bin=$(find . -type f -size +5M ! -name '*.tar*' ! -name '*.zip' ! -name '*.tgz' -printf '%s %p\n' | sort -n | tail -n1 | cut -d' ' -f2- || true)
+          if [ -n "$bin" ]; then
+            echo "Binary Stockfish: $bin"
+            cp "$bin" ../app/src/main/jniLibs/arm64-v8a/libstockfish.so
+            chmod +x ../app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          else
+            echo "::warning::Binary Stockfish tidak ditemukan - APK tetap dibuat tanpa engine"
+          fi
+
+      - name: Siapkan suara Piper (sherpa-onnx + model Indonesia)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHERPA_VERSION: v1.13.2
+        run: |
+          set -e
+          rm -f app/sherpa.enabled
+          rm -rf app/src/sherpa-api app/libs/sherpa-classes.jar
+          mkdir -p /tmp/sherpa app/libs app/src/main/jniLibs/arm64-v8a app/src/main/assets/tts
+          WS="$GITHUB_WORKSPACE"
+          cd /tmp/sherpa
+          used=""
+          for tag in "$SHERPA_VERSION" ""; do
+            if [ -n "$tag" ]; then rel="tags/$tag"; else rel="latest"; fi
+            json=$(curl -sL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/$rel")
+            url=$(echo "$json" | python3 -c "import sys,json; d=json.load(sys.stdin); import re; u=[a['browser_download_url'] for a in d.get('assets',[]) if re.fullmatch(r'sherpa-onnx-v?[0-9]+(\.[0-9]+)*\.aar', a['name'])]; print(u[0] if u else '')")
+            if [ -n "$url" ]; then
+              used=$(echo "$json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name',''))")
+              echo "AAR: $url (rilis $used)"
+              curl -sL -o sherpa.aar "$url"
+              break
+            fi
+          done
+          if [ ! -s sherpa.aar ]; then echo "::warning::AAR sherpa-onnx tidak ditemukan, memakai suara bawaan HP"; exit 1; fi
+          unzip -q -o sherpa.aar -d aar
+          cp aar/jni/arm64-v8a/*.so "$WS/app/src/main/jniLibs/arm64-v8a/"
+          if unzip -l aar/classes.jar | grep -q "com/k2fsa/sherpa/onnx/OfflineTts"; then
+            echo "Kelas Kotlin ada di dalam AAR"
+            cp aar/classes.jar "$WS/app/libs/sherpa-classes.jar"
+          else
+            echo "AAR tanpa kelas Kotlin: mengunduh sumber Kotlin API rilis $used"
+            mkdir -p "$WS/app/src/sherpa-api/com/k2fsa/sherpa/onnx"
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/contents/sherpa-onnx/kotlin-api?ref=$used" \
+              | python3 -c "import sys,json; [print(f['download_url']) for f in json.load(sys.stdin) if f['name'].endswith('.kt')]" > kt.txt
+            while read -r u; do curl -sL -o "$WS/app/src/sherpa-api/com/k2fsa/sherpa/onnx/$(basename "$u")" "$u"; done < kt.txt
+            test -s "$WS/app/src/sherpa-api/com/k2fsa/sherpa/onnx/Tts.kt"
+          fi
+          curl -sL -o piper.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-id_ID-news_tts-medium.tar.bz2"
+          tar xjf piper.tar.bz2
+          test -d vits-piper-id_ID-news_tts-medium
+          rm -f vits-piper-id_ID-news_tts-medium/MODEL_CARD vits-piper-id_ID-news_tts-medium/*.json
+          rm -rf "$WS/app/src/main/assets/tts/vits-piper-id_ID-news_tts-medium"
+          cp -r vits-piper-id_ID-news_tts-medium "$WS/app/src/main/assets/tts/"
+          touch "$WS/app/sherpa.enabled"
+          echo "Piper siap."
+
+      - name: Siapkan wake word "Hei Vulpi" (model kata kunci)
+        continue-on-error: true
+        run: |
+          set -e
+          rm -f app/wake.enabled
+          rm -rf app/src/main/assets/kws
+          if [ ! -f app/sherpa.enabled ]; then echo "Pustaka suara tidak ada, wake word dilewati"; exit 0; fi
+          WS="$GITHUB_WORKSPACE"
+          mkdir -p /tmp/kws "$WS/app/src/main/assets/kws"
+          cd /tmp/kws
+          curl -sL -o kws.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          tar xjf kws.tar.bz2
+          d=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+          test -d "$d"
+          pick() { f=$(ls "$d"/$1-*.int8.onnx 2>/dev/null | head -n1 || true); if [ -z "$f" ]; then f=$(ls "$d"/$1-*.onnx | head -n1); fi; echo "$f"; }
+          cp "$(pick encoder)" "$WS/app/src/main/assets/kws/encoder.onnx"
+          cp "$(pick decoder)" "$WS/app/src/main/assets/kws/decoder.onnx"
+          cp "$(pick joiner)" "$WS/app/src/main/assets/kws/joiner.onnx"
+          cp "$d/tokens.txt" "$WS/app/src/main/assets/kws/tokens.txt"
+          printf 'HEY VULPI @HEY_VULPI\nHAI VULPI @HAI_VULPI\nHALO VULPI @HALO_VULPI\nHEI VULPI @HEI_VULPI\n' > raw.txt
+          pip install --quiet sherpa-onnx click sentencepiece pypinyin
+          sherpa-onnx-cli text2token --tokens "$d/tokens.txt" --tokens-type bpe --bpe-model "$d/bpe.model" raw.txt keywords.txt
+          cat keywords.txt
+          test -s keywords.txt
+          cp keywords.txt "$WS/app/src/main/assets/kws/keywords.txt"
+          touch "$WS/app/wake.enabled"
+          echo "Wake word siap."
+
+      - name: Siapkan gerakan tangan (model MediaPipe)
+        continue-on-error: true
+        run: |
+          set -e
+          rm -f app/gesture.enabled app/src/main/assets/hand_landmarker.task
+          mkdir -p app/src/main/assets
+          curl -sL -o app/src/main/assets/hand_landmarker.task "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+          test "$(stat -c%s app/src/main/assets/hand_landmarker.task)" -gt 1000000
+          touch app/gesture.enabled
+          echo "Model gerakan tangan siap."
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        env:
+          AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
+        run: |
+          build() { gradle :app:assembleDebug --no-daemon 2>&1 | tee /tmp/build.log; return "${PIPESTATUS[0]}"; }
+          for attempt in 1 2 3 4; do
+            if build; then
+              echo "Build selesai."
+              exit 0
+            fi
+            removed=0
+            if grep -q -E "GestureControl|mediapipe" /tmp/build.log && [ -f app/gesture.enabled ]; then
+              rm -f app/gesture.enabled
+              removed=1
+              echo "::warning::Build dengan gerakan tangan gagal. Mencoba lagi tanpa gerakan tangan."
+            fi
+            if grep -q -E "WakeWord|KeywordSpotter" /tmp/build.log && [ -f app/wake.enabled ]; then
+              rm -f app/wake.enabled
+              removed=1
+              echo "::warning::Build dengan wake word gagal. Mencoba lagi tanpa wake word."
+            fi
+            if grep -q -E "NeuralVoice|OfflineTts|sherpa" /tmp/build.log && [ -f app/sherpa.enabled ]; then
+              rm -f app/sherpa.enabled app/wake.enabled
+              removed=1
+              echo "::warning::Build dengan suara Piper gagal. Mencoba lagi tanpa Piper."
+            fi
+            if [ "$removed" = 0 ]; then
+              for f in wake gesture sherpa; do
+                if [ -f "app/$f.enabled" ]; then
+                  rm -f "app/$f.enabled"
+                  if [ "$f" = sherpa ]; then rm -f app/wake.enabled; fi
+                  removed=1
+                  echo "::warning::Build gagal. Mencoba lagi tanpa $f."
+                  break
+                fi
+              done
+            fi
+            if [ "$removed" = 0 ]; then exit 1; fi
+          done
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vulpi-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
